@@ -1,0 +1,265 @@
+"use client";
+
+import { useThree, useFrame } from "@react-three/fiber";
+import { ScrollControls, Scroll, Stars } from "@react-three/drei";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import * as THREE from "three";
+import { SCROLL } from "../lib/sceneConfig";
+
+import { Effects } from "./Effects";
+import { Overlay } from "./Overlay";
+import { HeroShip } from "./HeroShip";
+import { CinematicCamera } from "./CinematicCamera";
+import { CinematicBackground } from "./CinematicBackground";
+// import { DevHUD } from "./DevHUD";
+import { LenisBridge } from "./LenisBridge";
+import { Scene2Group, TransitionFlash } from "./Scene2Group";
+import { Scene3Group } from "./Scene3Group";
+import { StarStreaks } from "./StarStreaks";
+import { useDirector } from "../lib/useDirector";
+import { useStreamingTrigger } from "../hooks/useStreamingTrigger";
+import { AssetOrchestrator } from "../lib/AssetOrchestrator";
+import { SceneDirector } from "../lib/SceneDirector";
+
+// Import from extracted modules
+import {
+    useTierController,
+    usePerformanceTier,
+    PerformanceContext,
+    TIERS,
+    TierControllerConfig,
+    PerformanceTier
+} from "../hooks/usePerformanceTier";
+
+// Re-export for backwards compatibility
+export { usePerformanceTier };
+export type { PerformanceTier };
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// EARTH LIMB BOUNCE LIGHT - Camera-reactive blue fill from Earth side
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function EarthLimbBounceLight({ tier }: { tier: 0 | 1 | 2 | 3 }) {
+    const lightRef = useRef<THREE.DirectionalLight>(null!);
+    const targetRef = useRef<THREE.Object3D>(null!);
+    const { camera } = useThree();
+    const tmp = useMemo(() => new THREE.Vector3(), []);
+
+    // Set light target after mount (refs aren't available in JSX)
+    useEffect(() => {
+        if (lightRef.current && targetRef.current) {
+            lightRef.current.target = targetRef.current;
+            // Aim near the ship once (constant position)
+            targetRef.current.position.set(-1.5, 0.15, -14);
+            targetRef.current.updateMatrixWorld();
+        }
+    }, []);
+
+    useFrame(() => {
+        if (!lightRef.current) return;
+        // Camera-space offset: screen right + slightly behind
+        tmp.set(10, 1.5, -18).applyQuaternion(camera.quaternion).add(camera.position);
+        lightRef.current.position.copy(tmp);
+    });
+
+    // Tier-based intensity - Each tier should look BETTER
+    // Tier 2/3 need MORE light to compensate for post-processing and look richer
+    const intensity = tier === 3 ? 0.28 : tier === 2 ? 0.22 : tier === 1 ? 0.16 : 0.0;
+
+    return (
+        <>
+            <object3D ref={targetRef} />
+            <directionalLight
+                ref={lightRef}
+                color="#64c8ff"
+                intensity={intensity}
+            />
+        </>
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SPACE SCENE GROUP - Isolated selector to prevent full SceneContent re-renders
+// ═══════════════════════════════════════════════════════════════════════════════
+function SpaceSceneGroup({ currentTier }: { currentTier: 0 | 1 | 2 | 3 }) {
+    const spaceOpacity = useDirector(state => state.sceneOpacity.spaceOpacity);
+    const perfTier = TIERS[currentTier];
+
+    if (spaceOpacity <= 0.01) return null;
+
+    return (
+        <group>
+            {/* Cinematic Lighting Rig */}
+            <ambientLight intensity={0.02 * spaceOpacity} color="#c8c8ff" />
+            <directionalLight position={[6, 8, 10]} intensity={1.5 * spaceOpacity} color="#fff6e8" />
+            <directionalLight position={[-6, 3, -8]} intensity={0.8 * spaceOpacity} color="#6080ff" />
+
+            {/* Cinematic Background */}
+            <Suspense fallback={null}>
+                <CinematicBackground tier={currentTier} />
+            </Suspense>
+
+            {/* Hero Ship */}
+            <Suspense fallback={null}>
+                <HeroShip tier={currentTier} />
+            </Suspense>
+
+            {/* Stars - hide when transitioning to Scene 2 */}
+            {spaceOpacity > 0.5 && (
+                <Stars
+                    radius={500}
+                    depth={200}
+                    count={perfTier.sparkleCount * 12}
+                    factor={4}
+                    saturation={0.12}
+                    fade
+                    speed={0.02}
+                />
+            )}
+
+            {/* Earth Limb Bounce Light */}
+            <EarthLimbBounceLight tier={currentTier} />
+        </group>
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SCENE CONTENT - Core scene composition
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function SceneContent({ currentTier, updatePerformance, isLoaded }: { currentTier: 0 | 1 | 2 | 3; updatePerformance: (delta: number) => void; isLoaded: boolean }) {
+    const { scene, gl, camera } = useThree();
+
+    // Enable predictive asset streaming based on scroll position (gated behind isLoaded)
+    useStreamingTrigger(isLoaded);
+
+    const perfTier = TIERS[currentTier];
+
+    // Discrete DPR update to prevent dynamic Canvas resizing inside frame loop
+    useEffect(() => {
+        const targetDpr = Math.min(perfTier.dpr, window.devicePixelRatio);
+        gl.setPixelRatio(targetDpr);
+    }, [perfTier.dpr, gl]);
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // GSAP SYNCHRONIZATION - Using SceneDirector
+    // ═══════════════════════════════════════════════════════════════════════════
+    useEffect(() => {
+        SceneDirector.init();
+        return () => SceneDirector.dispose();
+    }, []);
+
+    // Atmosphere: subtle fog for depth (low density = space, not underwater)
+    useEffect(() => {
+        scene.background = null;
+        scene.fog = new THREE.FogExp2('#0a0a12', 0.0012);
+    }, [scene]);
+
+    // Propagate tier changes to AssetOrchestrator for dynamic VRAM budgeting
+    useEffect(() => {
+        AssetOrchestrator.setTier(currentTier);
+    }, [currentTier]);
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // MAIN FRAME LOOP - All updates synchronized via SceneDirector
+    // ═══════════════════════════════════════════════════════════════════════════
+    useFrame((state, delta) => {
+        // Pass camera.position directly (implements CameraPosition) to avoid object allocation
+        SceneDirector.tick(state.clock.elapsedTime, delta, camera.position);
+
+        // Update tier controller metrics (after entry gate)
+        if (isLoaded) {
+            updatePerformance(delta);
+        }
+    });
+
+    return (
+        <PerformanceContext.Provider value={perfTier}>
+            {/* ═══════════════════════════════════════════════════════════════════
+                CINEMATIC CAMERA - One controller, no camera animation elsewhere!
+            ═══════════════════════════════════════════════════════════════════ */}
+            <CinematicCamera tier={currentTier} />
+
+            {/* ═══════════════════════════════════════════════════════════════════
+                TRANSITION FLASH - White flash between scenes
+            ═══════════════════════════════════════════════════════════════════ */}
+            <TransitionFlash />
+
+            {/* ═══════════════════════════════════════════════════════════════════
+                STAR STREAKS - Instanced particles during transitions
+            ═══════════════════════════════════════════════════════════════════ */}
+            <StarStreaks />
+
+            {/* ═══════════════════════════════════════════════════════════════════
+                SPACE SCENE - Fades out during transition
+            ═══════════════════════════════════════════════════════════════════ */}
+            <SpaceSceneGroup currentTier={currentTier} />
+
+            {/* ═══════════════════════════════════════════════════════════════════
+                SCENE 2 - Saturn Scene
+            ═══════════════════════════════════════════════════════════════════ */}
+            <Suspense fallback={null}>
+                <Scene2Group tier={currentTier} />
+            </Suspense>
+
+            {/* ═══════════════════════════════════════════════════════════════════
+                 SCENE 3 - Neptune Outpost
+             ═══════════════════════════════════════════════════════════════════ */}
+            <Suspense fallback={null}>
+                <Scene3Group tier={currentTier} />
+            </Suspense>
+
+            {/* Post-Processing - Quality controlled by tier */}
+            <Effects targetTier={currentTier} />
+        </PerformanceContext.Provider>
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// EXPERIENCE - Main entry point (now declarative composition)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+export function Experience({ isLoaded = false }: { isLoaded?: boolean } = {}) {
+    // Detect mobile — synchronous initializer ensures useMemo reads correct value
+    const [isMobile, setIsMobile] = useState(() => {
+        if (typeof window === "undefined") return false;
+        return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
+            || window.innerWidth < 768;
+    });
+    const setDirectorTier = useDirector(state => state.setTier);
+
+    useEffect(() => {
+        const checkMobile = () => setIsMobile(window.innerWidth < 768);
+        window.addEventListener('resize', checkMobile, { passive: true });
+        return () => window.removeEventListener('resize', checkMobile);
+    }, []);
+
+    // Tier controller config based on device + runtime readiness
+    const tierConfig: TierControllerConfig = useMemo(() => ({
+        startTier: isMobile ? 1 : 2,
+        maxTier: isMobile ? 1 : 3,
+        downshiftDuration: 1600,
+        upshiftDuration: 3200,
+        cooldownDuration: 2200,
+        warmupDuration: 4500,
+        enabled: isLoaded,
+    }), [isMobile, isLoaded]);
+
+    const { currentTier, updatePerformance } = useTierController(tierConfig);
+
+    // Keep Director store tier in sync for debugging/UI consumers.
+    useEffect(() => {
+        setDirectorTier(currentTier);
+    }, [currentTier, setDirectorTier]);
+
+    return (
+        <ScrollControls pages={SCROLL.pages} damping={0}>
+            {/* Lenis provides smooth scrolling, ScrollControls provides scroll.offset */}
+            <LenisBridge />
+            <SceneContent currentTier={currentTier} updatePerformance={updatePerformance} isLoaded={isLoaded} />
+            <Scroll html style={{ width: '100%', height: '100%', pointerEvents: 'none' }}>
+                <Overlay />
+            </Scroll>
+        </ScrollControls>
+    );
+}
